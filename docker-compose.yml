@@ -1,0 +1,276 @@
+version: "3.9"
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: review_mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: test
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --server-id=1
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+    networks:
+      - app-net
+  cancel-server:
+    image: canal/canal-server:v1.1.7
+    container_name: cancel-server
+    ports:
+      - "11111:11111"
+    environment:
+      - canal.destinations=example
+      - canal.serverMode=kafka
+      - canal.mq.servers=kafka1:29092
+      - canal.mq.topic=review
+      - canal.instance.master.address=review_mysql:3306
+      - canal.instance.dbUsername=root
+      - canal.instance.dbPassword=root
+      - canal.instance.connectionCharset=UTF-8
+      - canal.instance.tsdb.enable=true
+      - canal.instance.gtidon=false
+      - canal.instance.filter.regex=.*\\..*
+    networks:
+      - app-net
+    depends_on:
+      - mysql
+      - kafka1
+
+
+  redis:
+    image: redis:7
+    container_name: review_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - app-net
+
+  consul-server-1:
+    image: hashicorp/consul:1.17
+    container_name: consul-server-1
+    command: >
+      agent -server -ui
+      -node=consul-server-1
+      -bootstrap-expect=3
+      -client=0.0.0.0
+      -retry-join=consul-server-1
+      -retry-join=consul-server-2
+      -retry-join=consul-server-3
+    volumes:
+      - consul-server-1-data:/consul/data
+    networks: [app-net]
+
+  consul-server-2:
+    image: hashicorp/consul:1.17
+    container_name: consul-server-2
+    command: >
+      agent -server
+      -node=consul-server-2
+      -bootstrap-expect=3
+      -client=0.0.0.0
+      -retry-join=consul-server-1
+      -retry-join=consul-server-2
+      -retry-join=consul-server-3
+    volumes:
+      - consul-server-2-data:/consul/data
+    networks: [app-net]
+    depends_on: [consul-server-1]
+
+  consul-server-3:
+    image: hashicorp/consul:1.17
+    container_name: consul-server-3
+    command: >
+      agent -server
+      -node=consul-server-3
+      -bootstrap-expect=3
+      -client=0.0.0.0
+      -retry-join=consul-server-1
+      -retry-join=consul-server-2
+      -retry-join=consul-server-3
+    volumes:
+      - consul-server-3-data:/consul/data
+    networks: [app-net]
+    depends_on: [consul-server-1]
+
+  consul-client:
+    image: hashicorp/consul:1.17
+    container_name: consul-client
+    command: >
+      agent -ui
+      -node=consul-client
+      -client=0.0.0.0
+      -retry-join=consul-server-1
+      -retry-join=consul-server-2
+      -retry-join=consul-server-3
+    ports:
+      - "8500:8500"
+      - "8600:8600/tcp"
+      - "8600:8600/udp"
+    networks: [app-net]
+    depends_on:
+      - consul-server-1
+      - consul-server-2
+      - consul-server-3
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+
+  review-service:
+    build:
+      context: ./review-service
+      dockerfile: Dockerfile
+      target: dev
+    volumes:
+      - ./review-service:/src
+    container_name: review-service
+    networks: [app-net]
+    ports:
+      - "8000:8000"
+      - "9000:9000"
+    depends_on:
+      - mysql
+      - redis
+      - consul-client
+
+  review-b:
+    build:
+      context: ./review-b
+      dockerfile: Dockerfile
+      target: dev
+    volumes:
+      - ./review-b:/src
+    container_name: review-b
+    networks: [app-net]
+    ports:
+      - "8083:8083"
+      - "9093:9093"
+    depends_on:
+      - review-service
+      - consul-client
+
+  review-o:
+    build:
+      context: ./review-o
+      dockerfile: Dockerfile
+      target: dev
+    volumes:
+      - ./review-o:/src
+    container_name: review-o
+    networks: [app-net]
+    ports:
+      - "8084:8084"
+      - "9094:9094"
+    depends_on:
+      - review-service
+      - consul-client
+
+  review-job:
+    build:
+      context: ./review-job
+      dockerfile: Dockerfile
+      target: dev
+    volumes:
+      - ./review-job:/src
+    container_name: review-job
+    networks: [app-net]
+    ports:
+      - "8001:8001"
+      - "9001:9001"
+    depends_on:
+      - mysql
+      - redis
+      - consul-client
+      - kafka1
+      - elasticsearch
+
+  zoo1:
+    image: confluentinc/cp-zookeeper:7.3.2
+    hostname: zoo1
+    container_name: zoo1
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_SERVER_ID: 1
+      ZOOKEEPER_SERVERS: zoo1:2888:3888
+    networks: [app-net]
+
+  kafka1:
+    image: confluentinc/cp-kafka:7.3.2
+    hostname: kafka1
+    container_name: kafka1
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+      - "9999:9999"
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka1:19092,EXTERNAL://${DOCKER_HOST_IP:-127.0.0.1}:9092,DOCKER://kafka1:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,DOCKER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_ZOOKEEPER_CONNECT: "zoo1:2181"
+      KAFKA_BROKER_ID: 1
+      KAFKA_LOG4J_LOGGERS: "kafka.controller=INFO,kafka.producer.async.DefaultEventHandler=INFO,state.change.logger=INFO"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_JMX_PORT: 9999
+      KAFKA_JMX_HOSTNAME: ${DOCKER_HOST_IP:-127.0.0.1}
+      KAFKA_AUTHORIZER_CLASS_NAME: kafka.security.authorizer.AclAuthorizer
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "true"
+    networks: [app-net]
+    depends_on:
+      - zoo1
+
+  kafka-ui:
+    container_name: kafka-ui
+    image: provectuslabs/kafka-ui:latest
+    ports:
+      - 8080:8080
+    depends_on:
+      - kafka1
+    environment:
+      DYNAMIC_CONFIG_ENABLED: "TRUE"
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zoo1:2181
+    networks: [app-net]
+  elasticsearch:
+      container_name: elasticsearch
+      image: docker.elastic.co/elasticsearch/elasticsearch:8.9.1
+      environment:
+        - node.name=elasticsearch
+        - ES_JAVA_OPTS=-Xms512m -Xmx512m
+        - discovery.type=single-node
+        - xpack.security.enabled=false
+      ports:
+        - 9200:9200
+        - 9300:9300
+      networks:
+        - app-net
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.9.1
+    container_name: kibana
+    ports:
+      - 5601:5601
+    networks:
+      - app-net
+    depends_on:
+      - elasticsearch
+
+
+networks:
+  app-net:
+    driver: bridge
+volumes:
+  mysql-data:
+  redis-data:
+  consul-server-1-data:
+  consul-server-2-data:
+  consul-server-3-data:

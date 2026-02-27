@@ -1,0 +1,24 @@
+server:
+  http:
+    addr: 0.0.0.0:8000
+    timeout: 1s
+  grpc:
+    addr: 0.0.0.0:9000
+    timeout: 1s
+data:
+  database:
+    driver: mysql
+    source: root:root@tcp(review_mysql:3306)/test?parseTime=True&loc=Local
+  redis:
+    addr: review_redis:6379
+    read_timeout: 0.2s
+    write_timeout: 0.2s
+snowflake:
+  start_time: "2023-01-01"
+  machine_id: 1
+registry:
+  consul:
+    address: consul-client:8500
+    scheme: http
+elasticsearch:
+  addr: elasticsearch:9200
